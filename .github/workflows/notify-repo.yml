@@ -1,0 +1,77 @@
+# Reusable cross-repo notifier for Void Projects.
+#
+# Fires a repository_dispatch event at another repo in the org so that repo's
+# workflows can react (e.g. a content repo telling its infra repo to redeploy).
+# Callers trigger this on their own events (push, etc.) and pass the target repo
+# and event type; this workflow handles auth and the API call.
+#
+# Auth is an org-owned GitHub App (no personal PAT). The App's id and private key
+# live as ORGANIZATION Actions secrets (VOIDPROJECTS_DEPLOY_APP_ID,
+# VOIDPROJECTS_DEPLOY_PRIVATE_KEY),
+# so any repo can call this with just `secrets: inherit` — no per-repo secret setup.
+# A short-lived (1h) installation token is minted per run and SCOPED to the single
+# target repo, so even though the App is installed org-wide, each run's token can
+# only reach the one repo it is notifying.
+#
+# repository_dispatch requires the App's Contents: write permission (there is no
+# narrower "dispatch" permission); least privilege is enforced by the per-run scope.
+#
+# This reusable workflow lives in the PUBLIC voidprojects-workflows repo so any repo
+# in the org — public or private — can call it (public repos cannot consume reusable
+# workflows hosted in a private repo).
+name: notify-repo
+
+on:
+  workflow_call:
+    inputs:
+      target-repo:
+        description: Repo (name only, same org) to send the repository_dispatch to.
+        type: string
+        required: true
+      event-type:
+        description: repository_dispatch event_type the target repo listens for.
+        type: string
+        required: true
+      client-payload-json:
+        description: >-
+          Optional JSON object merged into client_payload. The source repo
+          (`source`) and commit (`sha`) are always added automatically.
+        type: string
+        default: '{}'
+    secrets:
+      # Passed via `secrets: inherit` from the caller (org-level secrets).
+      VOIDPROJECTS_DEPLOY_APP_ID:
+        required: true
+      VOIDPROJECTS_DEPLOY_PRIVATE_KEY:
+        required: true
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    # No GITHUB_TOKEN permissions needed: auth is the App installation token.
+    permissions: {}
+    steps:
+      # actions/create-github-app-token@v3.2.0
+      - id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          app-id: ${{ secrets.VOIDPROJECTS_DEPLOY_APP_ID }}
+          private-key: ${{ secrets.VOIDPROJECTS_DEPLOY_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.target-repo }}
+
+      - name: Send repository_dispatch
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          payload=$(jq -nc \
+            --arg evt "${{ inputs.event-type }}" \
+            --arg src "${{ github.repository }}" \
+            --arg sha "${{ github.sha }}" \
+            --argjson extra '${{ inputs.client-payload-json }}' \
+            '{event_type: $evt, client_payload: ($extra + {source: $src, sha: $sha})}')
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository_owner }}/${{ inputs.target-repo }}/dispatches" \
+            -d "$payload"
